@@ -1,3 +1,9 @@
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data.distributed import DistributedSampler
+import argparse
+import os
 from einops import rearrange
 import torch
 import torch.optim as optim
@@ -68,3 +74,99 @@ def vqemaautoencoder_train(model, training_loader, data_variance, num_training_u
 
     torch.save(model.state_dict(), "vqema_autoencoder.pth")
     return train_res_recon_error, train_res_perplexity
+
+
+def setup_ddp(rank, world_size):
+    """Initialize distributed training"""
+    os.environ['MASTER_ADDR'] = 'localhost'
+    os.environ['MASTER_PORT'] = '12355'
+    dist.init_process_group("nccl", rank=rank, world_size=world_size)
+
+def cleanup_ddp():
+    """Cleanup distributed training"""
+    dist.destroy_process_group()
+
+def train_model_ddp(rank, world_size, model, loader, loss_fn, optimizer, epochs, device):
+    """Distributed version of train_model"""
+    setup_ddp(rank, world_size)
+    
+    # Move model to current device and wrap with DDP
+    model = model.to(rank)
+    model = DDP(model, device_ids=[rank])
+    
+    # Use distributed sampler
+    sampler = DistributedSampler(loader.dataset, num_replicas=world_size, rank=rank)
+    ddp_loader = torch.utils.data.DataLoader(
+        loader.dataset, 
+        batch_size=loader.batch_size, 
+        sampler=sampler,
+        num_workers=loader.num_workers,
+        pin_memory=loader.pin_memory
+    )
+    
+    # Call original training function
+    losses = train_model(model, ddp_loader, loss_fn, optimizer, epochs, rank)
+    
+    cleanup_ddp()
+    return losses
+
+def vqemaautoencoder_train_ddp(rank, world_size, model, training_loader, data_variance, 
+                              num_training_updates=15000, learning_rate=1e-3, device="cuda"):
+    """Distributed version of vqemaautoencoder_train"""
+    setup_ddp(rank, world_size)
+    
+    # Move model to current device and wrap with DDP
+    model = model.to(rank)
+    model = DDP(model, device_ids=[rank])
+    
+    # Use distributed sampler
+    sampler = DistributedSampler(training_loader.dataset, num_replicas=world_size, rank=rank)
+    ddp_loader = torch.utils.data.DataLoader(
+        training_loader.dataset, 
+        batch_size=training_loader.batch_size, 
+        sampler=sampler,
+        num_workers=training_loader.num_workers,
+        pin_memory=training_loader.pin_memory
+    )
+    
+    # Call original training function
+    results = vqemaautoencoder_train(model, ddp_loader, data_variance, num_training_updates, learning_rate, rank)
+    
+    cleanup_ddp()
+    return results
+
+def multi_gpu_train(model, dataloader, loss_fn, optimizer, epochs, device="cuda", 
+                   training_type="standard", data_variance=None, **kwargs):
+    """
+    Multi-GPU training wrapper that automatically detects available GPUs
+    
+    Args:
+        training_type: "standard" for train_model, "vqema" for vqemaautoencoder_train
+        **kwargs: Additional arguments for the specific training function
+    """
+    world_size = torch.cuda.device_count()
+    
+    if world_size <= 1:
+        print("Single GPU training")
+        if training_type == "standard":
+            return train_model(model, dataloader, loss_fn, optimizer, epochs, device)
+        elif training_type == "vqema":
+            return vqemaautoencoder_train(model, dataloader, data_variance, **kwargs)
+    else:
+        print(f"Multi-GPU training detected: {world_size} GPUs")
+        
+        if training_type == "standard":
+            mp.spawn(
+                train_model_ddp,
+                args=(world_size, model, dataloader, loss_fn, optimizer, epochs, device),
+                nprocs=world_size,
+                join=True
+            )
+        elif training_type == "vqema":
+            mp.spawn(
+                vqemaautoencoder_train_ddp,
+                args=(world_size, model, dataloader, data_variance),
+                nprocs=world_size,
+                join=True
+            )
+
