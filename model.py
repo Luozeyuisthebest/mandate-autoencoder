@@ -456,14 +456,14 @@ class Conv_Autoencoder(nn.Module):
 
 class Sparse_Autoencoder_Fixed(Sparse_Autoencoder):
     """
-    修复版本的稀疏自编码器，解决DataParallel模式下的encoded属性访问问题
+    Solve the problem of accessing the encoded property in the DataParallel mode
     """
     def sparse_loss(self, y_pred, y_true, encoded=None):
         """
-        修改后的稀疏损失函数，接受encoded作为参数
+        Accept encoded as a parameter
         """
         if encoded is None:
-            # 如果没有提供encoded，则手动计算（用于单GPU情况）
+            # Singe GPU：Manual calculation
             encoded = self.activation(self.encoder(y_true))
         
         mse_loss = nn.functional.mse_loss(y_pred, y_true)
