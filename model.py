@@ -452,3 +452,23 @@ class Conv_Autoencoder(nn.Module):
     def calculate_loss(self,output,target):
         """calculate MSE loss for the autoencoder"""
         return F.mse_loss(output,target)
+
+
+class Sparse_Autoencoder_Fixed(Sparse_Autoencoder):
+    """
+    修复版本的稀疏自编码器，解决DataParallel模式下的encoded属性访问问题
+    """
+    def sparse_loss(self, y_pred, y_true, encoded=None):
+        """
+        修改后的稀疏损失函数，接受encoded作为参数
+        """
+        if encoded is None:
+            # 如果没有提供encoded，则手动计算（用于单GPU情况）
+            encoded = self.activation(self.encoder(y_true))
+        
+        mse_loss = nn.functional.mse_loss(y_pred, y_true)
+        mean_activation = torch.mean(encoded, dim=0)
+        kl = self.sparsity_level * torch.log(self.sparsity_level / (mean_activation + 1e-10)) + \
+             (1 - self.sparsity_level) * torch.log((1 - self.sparsity_level) / (1 - mean_activation + 1e-10))
+        kl_div = torch.sum(kl)
+        return mse_loss + self.lambda_sparse * kl_div
